@@ -264,7 +264,7 @@ class AlgorithmSessionTests(unittest.TestCase):
         webserver._start_smart_parent(self.smart_settings)
         for account in ("A", "B"):
             for kind in ("MARKET_ORDER", "DELAYED_MARKET_ORDER", "LIMIT_ORDER",
-                         "LIMIT_ORDER_FOK", "CANCEL_OPEN_ORDERS", "CURRENCY_CONVERSION"):
+                         "LIMIT_ORDER_IOC", "CANCEL_OPEN_ORDERS", "CURRENCY_CONVERSION"):
                 for symbol in ("XYZ", "OTHER", None):
                     with self.subTest(account=account, kind=kind, symbol=symbol):
                         with self.assertRaisesRegex(ValueError, "owns this account"):
@@ -337,7 +337,7 @@ class AlgorithmSessionTests(unittest.TestCase):
 
     def test_algorithm_order_handoff_bypasses_manual_guard_but_not_stop(self):
         webserver._start_fast_strategy(self.fast_command)
-        command = {"type": "LIMIT_ORDER_FOK", "account_id": "A", "symbol": "AAPL",
+        command = {"type": "LIMIT_ORDER_IOC", "account_id": "A", "symbol": "AAPL",
                    "command_id": "child-1"}
         webserver._publish_fast_trading_command(command, "A")
         self.producer.publish_order.assert_called_once_with(command, key="A")
@@ -349,7 +349,7 @@ class AlgorithmSessionTests(unittest.TestCase):
     def test_fast_handoff_proceeds_while_smart_selling_shares_account_on_another_symbol(self):
         webserver._start_fast_strategy(self.fast_command)
         webserver._start_smart_parent({**self.smart_settings, "account_ids": ["A"]})
-        command = {"type": "LIMIT_ORDER_FOK", "account_id": "A", "symbol": "AAPL",
+        command = {"type": "LIMIT_ORDER_IOC", "account_id": "A", "symbol": "AAPL",
                    "command_id": "child-1"}
         webserver._publish_fast_trading_command(command, "A")
         self.producer.publish_order.assert_called_once_with(command, key="A")

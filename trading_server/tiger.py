@@ -1118,7 +1118,7 @@ class TigerBroker:
             cancel_field, cancel_value = extract_order_cancel_ref(order)
             if cancel_field is None or cancel_value is None:
                 skipped_missing_id += 1
-                LOGGER.warning("Skipping Tiger FOK open order without usable cancel id: %s", order)
+                LOGGER.warning("Skipping Tiger IOC open order without usable cancel id: %s", order)
                 continue
 
             try:
@@ -1130,7 +1130,7 @@ class TigerBroker:
             except Exception:
                 failed += 1
                 LOGGER.exception(
-                    "Failed cancelling Tiger FOK remainder command_id=%s account=%s symbol=%s %s=%s order=%s",
+                    "Failed cancelling Tiger IOC remainder command_id=%s account=%s symbol=%s %s=%s order=%s",
                     command_id(command),
                     account,
                     target_symbol or "<all>",
@@ -1140,7 +1140,7 @@ class TigerBroker:
                 )
 
         LOGGER.info(
-            "Tiger FOK cancel check command_id=%s account=%s symbol=%s placed_order_id=%s fetched=%d matched=%d cancelled=%d failed=%d skipped_missing_id=%d",
+            "Tiger IOC cancel check command_id=%s account=%s symbol=%s placed_order_id=%s fetched=%d matched=%d cancelled=%d failed=%d skipped_missing_id=%d",
             command_id(command),
             account,
             target_symbol or "<all>",
@@ -1152,14 +1152,14 @@ class TigerBroker:
             skipped_missing_id,
         )
 
-    def place_limit_order_fok(self, command: Dict[str, Any]) -> None:
+    def place_limit_order_ioc(self, command: Dict[str, Any]) -> None:
         account = self.resolve_account(command)
         target_symbol = normalize_symbol_for_compare(command.get("symbol"))
         tiger_order_id = self.place_limit_order(command)
 
         if self.dry_run:
             LOGGER.info(
-                "DRY RUN Tiger FOK cancel check command_id=%s account=%s symbol=%s",
+                "DRY RUN Tiger IOC cancel check command_id=%s account=%s symbol=%s",
                 command_id(command),
                 account,
                 target_symbol or "<all>",
@@ -1167,7 +1167,7 @@ class TigerBroker:
             return
 
         if tiger_order_id is None:
-            raise RuntimeError("Tiger FOK limit order command_id=%s returned no order id" % command_id(command))
+            raise RuntimeError("Tiger IOC limit order command_id=%s returned no order id" % command_id(command))
         self._cancel_open_orders_for_placed_order(
             account=account,
             target_symbol=target_symbol,
@@ -1665,6 +1665,7 @@ class TradingCommandConsumer:
             "MARKET_ORDER",
             "DELAYED_MARKET_ORDER",
             "LIMIT_ORDER",
+            "LIMIT_ORDER_IOC",
             "LIMIT_ORDER_FOK",
             "CANCEL_OPEN_ORDERS",
             "CURRENCY_CONVERSION",
@@ -1700,9 +1701,9 @@ class TradingCommandConsumer:
             self._publish_snapshot_after_command(command)
             return
 
-        if cmd_type == "LIMIT_ORDER_FOK":
-            LOGGER.info("Executing Tiger FOK limit order: %s", command_summary(command))
-            self._broker.place_limit_order_fok(command)
+        if cmd_type in {"LIMIT_ORDER_IOC", "LIMIT_ORDER_FOK"}:
+            LOGGER.info("Executing Tiger IOC limit order: %s", command_summary(command))
+            self._broker.place_limit_order_ioc(command)
             self._publish_snapshot_after_command(command)
             return
 

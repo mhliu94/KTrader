@@ -249,7 +249,7 @@ def build_limit_order_command(
     return _add_broker_metadata(cmd, account_id, account_metas)
 
 
-def build_limit_order_fok_command(
+def build_limit_order_ioc_command(
     account_id: str,
     symbol: str,
     side: str,
@@ -265,8 +265,8 @@ def build_limit_order_fok_command(
         limit_price=limit_price,
         account_metas=account_metas,
     )
-    cmd["type"] = "LIMIT_ORDER_FOK"
-    cmd["time_in_force"] = "FOK"
+    cmd["type"] = "LIMIT_ORDER_IOC"
+    cmd["time_in_force"] = "IOC"
     cmd["cancel_unfilled"] = True
     return cmd
 

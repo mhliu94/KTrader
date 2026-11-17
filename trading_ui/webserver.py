@@ -302,6 +302,7 @@ def _publish_control_command(command: Dict, key: str) -> None:
     """Manual order instructions cannot interfere with an algorithm's accounts."""
     places_order = command.get("type") in {
         "LIMIT_ORDER",
+        "LIMIT_ORDER_IOC",
         "LIMIT_ORDER_FOK",
         "MARKET_ORDER",
         "DELAYED_MARKET_ORDER",

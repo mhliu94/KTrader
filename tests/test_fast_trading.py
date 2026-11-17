@@ -313,8 +313,8 @@ class FastTradingCycleTests(unittest.TestCase):
         self.assertEqual(result.limit_price, 105)
         self.assertEqual(result.commands[0]["limit_price"], 105)
         self.assertEqual(result.commands[0]["side"], "BUY")
-        self.assertEqual(result.commands[0]["type"], "LIMIT_ORDER_FOK")
-        self.assertEqual(result.commands[0]["time_in_force"], "FOK")
+        self.assertEqual(result.commands[0]["type"], "LIMIT_ORDER_IOC")
+        self.assertEqual(result.commands[0]["time_in_force"], "IOC")
         self.assertTrue(result.commands[0]["cancel_unfilled"])
 
     def test_mode_f_sums_only_top_n_bids(self):
@@ -365,8 +365,8 @@ class FastTradingCycleTests(unittest.TestCase):
         self.assertEqual(result.limit_price, 95)
         self.assertEqual(result.commands[0]["limit_price"], 95)
         self.assertEqual(result.commands[0]["side"], "SELL")
-        self.assertEqual(result.commands[0]["type"], "LIMIT_ORDER_FOK")
-        self.assertEqual(result.commands[0]["time_in_force"], "FOK")
+        self.assertEqual(result.commands[0]["type"], "LIMIT_ORDER_IOC")
+        self.assertEqual(result.commands[0]["time_in_force"], "IOC")
         self.assertTrue(result.commands[0]["cancel_unfilled"])
 
     def test_even_allocation_discards_indivisible_remainder(self):
@@ -416,7 +416,7 @@ class FastTradingCycleTests(unittest.TestCase):
                 for command in result.commands:
                     self.assertEqual(command["fast_trading_target_percentage"], 30)
                     self.assertEqual(command["fast_trading_target_qty"], 302)
-                    self.assertEqual(command["type"], "LIMIT_ORDER_FOK")
+                    self.assertEqual(command["type"], "LIMIT_ORDER_IOC")
 
     def test_oversized_targets_preserve_depth_price_limits_rounding_and_allocation(self):
         for mode, prices in (("E", (8, 9, 11, 12)), ("F", (12, 11, 9, 8))):
@@ -452,7 +452,7 @@ class FastTradingCycleTests(unittest.TestCase):
                         self.assertEqual(command["side"], "BUY" if mode == "E" else "SELL")
                         self.assertEqual(command["fast_trading_target_percentage"], percentage)
                         self.assertEqual(command["fast_trading_target_qty"], target_qty)
-                        self.assertEqual(command["type"], "LIMIT_ORDER_FOK")
+                        self.assertEqual(command["type"], "LIMIT_ORDER_IOC")
                         self.assertEqual(command["limit_price"], 10)
 
     def test_oversized_targets_require_capacity_for_the_full_scaled_quantity(self):

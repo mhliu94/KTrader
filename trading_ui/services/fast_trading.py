@@ -13,7 +13,7 @@ from .market_data import BookLevel, MarketDataStore, OrderBookSnapshot
 from .operations_log import OperationsLog
 from .orders import (
     FAST_TRADING_TARGET_PERCENTAGE_CHOICES,
-    build_limit_order_fok_command,
+    build_limit_order_ioc_command,
     parse_total_target_position,
 )
 
@@ -523,7 +523,7 @@ def build_fast_trading_cycle_commands(
     result.allocated_quantity = sum(allocations.values())
     cycle_id = cycle_id or f"fast_{mode}_{clean_symbol}_{int(time.time() * 1_000_000)}"
     for account_id, qty in allocations.items():
-        cmd = build_limit_order_fok_command(
+        cmd = build_limit_order_ioc_command(
             account_id=account_id,
             symbol=clean_symbol,
             side=order_side,
@@ -948,7 +948,7 @@ class FastTradingStrategyManager:
             for cmd in result.commands:
                 cmd["fast_trading_cycle_seconds"] = cycle_seconds
                 account_id = str(cmd.get("account_id") or "").strip()
-                key = account_id or "LIMIT_ORDER_FOK"
+                key = account_id or "LIMIT_ORDER_IOC"
                 if test_mode:
                     cmd["fast_trading_test_mode"] = True
                     LOGGER.info(

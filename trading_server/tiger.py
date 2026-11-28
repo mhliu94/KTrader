@@ -26,9 +26,11 @@ from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
 
 try:
-    from .account_delta import AccountDeltaPublisher, OrderChanges
+    from .account_delta import AccountDeltaPublisher
+    from .holdings_timer import HoldingsTimer, PositionProjection
 except ImportError:  # Direct script launcher.
-    from account_delta import AccountDeltaPublisher, OrderChanges
+    from account_delta import AccountDeltaPublisher
+    from holdings_timer import HoldingsTimer, PositionProjection
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 LOGGER = logging.getLogger("tiger-trading-server")
@@ -1455,7 +1457,11 @@ class AccountReporter:
         self._thread: Optional[threading.Thread] = None
         self._publish_lock = threading.RLock()
         self._account_deltas = {}
-        self._order_changes = {}
+        self._wake_orders = threading.Event()
+        self._holdings_timer = HoldingsTimer(lambda: self._publish_all("periodic"), self._interval_seconds)
+        self._positions = {}
+        for account, _ in self._targets:
+            self._positions[account] = PositionProjection(lambda snapshot, full, a=account: self._send_position(a, snapshot, full))
         self._tracked_orders = {}
 
     def start(self) -> None:
@@ -1476,6 +1482,7 @@ class AccountReporter:
         )
         self._thread = threading.Thread(target=self._run, name="tiger-account-reporter", daemon=True)
         self._thread.start()
+        self._holdings_timer.start()
         LOGGER.info(
             "Reporting Tiger account snapshots every %s seconds to topic=%s",
             self._interval_seconds,
@@ -1483,13 +1490,14 @@ class AccountReporter:
         )
 
     def stop(self) -> None:
+        self._holdings_timer.close()
+        self._wake_orders.set()
         if self._thread is not None:
             self._thread.join(timeout=5)
         if self._producer is not None:
             self._producer.flush(2.0)
 
     def _poll_order_changes(self):
-        changed = False
         client = self._broker._trade_client
         for ui_account, real_account in self._targets:
             try:
@@ -1524,35 +1532,45 @@ class AccountReporter:
                 for identity, order in observed.items():
                     raw_status = pick_first_attr(order, ('status',), '')
                     status = getattr(raw_status, 'name', str(raw_status)).upper()
-                    snapshots.append({'order_id': identity, 'status': status,
-                        'filled_quantity': as_float(pick_first_attr(order, ('filled', 'filled_quantity', 'filled_qty'), 0))})
+                    action = pick_first_attr(order, ('action', 'side'), '')
+                    def stamp(names):
+                        raw = pick_first_attr(order, names, None)
+                        if isinstance(raw, (float, int)):
+                            return datetime.fromtimestamp(raw / (1000 if abs(raw) > 1e11 else 1), timezone.utc).isoformat()
+                        return raw.isoformat() if isinstance(raw, datetime) and raw.tzinfo else None
+                    snapshots.append({'order_id': identity, 'status': status, 'account_id': ui_account,
+                        'symbol': extract_order_symbol(order), 'side': getattr(action, 'name', str(action)).upper(),
+                        'quantity': pick_first_attr(order, ('quantity', 'total_quantity'), 0),
+                        'filled_quantity': as_float(pick_first_attr(order, ('filled', 'filled_quantity', 'filled_qty'), 0)),
+                        'average_fill_price': pick_first_attr(order, ('avg_fill_price','average_fill_price'), None),
+                        'created_at': stamp(('order_time','create_time','created_at')),
+                        'updated_at': stamp(('update_time','updated_at'))})
                     tracked[identity] = status
-                changes = self._order_changes.setdefault(real_account, OrderChanges())
-                changed = changes.observe(snapshots) or changed
+                self._positions[ui_account].observe(snapshots)
             except Exception:
                 LOGGER.exception('Tiger order polling failed account_id=%s; retrying', ui_account)
-        return changed
 
     def _run(self) -> None:
-        next_full, refresh_until, next_assets = 0.0, 0.0, 0.0
         while not self._stop_event.is_set():
             started = time.monotonic()
-            if self._poll_order_changes():
-                refresh_until = started + 10
-                next_assets = 0
-            now = time.monotonic()
-            if now >= next_full or now < refresh_until and now >= next_assets:
-                self._publish_all('periodic' if now >= next_full else 'order_change')
-                if now >= next_full:
-                    next_full = time.monotonic() + self._interval_seconds
-                next_assets = time.monotonic() + 1
-            self._stop_event.wait(max(.05, 1.0 - (time.monotonic() - started)))
+            self._poll_order_changes()
+            self._wake_orders.wait(max(.05, 1.0 - (time.monotonic() - started)))
+            self._wake_orders.clear()
 
     def publish_all_now(self, reason: str = "manual") -> None:
-        if self._producer is None:
-            LOGGER.debug("Skipping immediate Tiger account snapshot because account reporter is not running.")
-            return
-        self._publish_all(reason)
+        self._wake_orders.set()
+
+    def _send_position(self, ui_account, snapshot, full):
+        def deliver(event):
+            reports = []
+            self._producer.produce(topic=self._topic, key=ui_account.encode('utf-8'),
+                value=json.dumps(event, allow_nan=False).encode('utf-8'),
+                on_delivery=lambda error, message: reports.append(error))
+            self._producer.flush(10)
+            if not reports or any(error is not None for error in reports):
+                raise RuntimeError('Account update delivery was not acknowledged')
+        publisher = self._account_deltas.setdefault(ui_account, AccountDeltaPublisher())
+        return publisher.publish(snapshot, deliver, force=full, automatic_checkpoint=False)
 
     def _publish_all(self, reason: str) -> None:
         assert self._producer is not None
@@ -1560,16 +1578,10 @@ class AccountReporter:
         with self._publish_lock:
             for ui_account, real_account in self._targets:
                 try:
+                    tracker = self._positions[ui_account]
+                    token = tracker.begin()
                     snapshot = self._broker.account_snapshot(ui_account, real_account)
-                    def deliver(event):
-                        reports = []
-                        self._producer.produce(topic=self._topic, key=ui_account.encode('utf-8'),
-                            value=json.dumps(event, allow_nan=False).encode('utf-8'),
-                            on_delivery=lambda error, message: reports.append(error))
-                        self._producer.flush(10)
-                        if not reports or any(error is not None for error in reports):
-                            raise RuntimeError('Account update delivery was not acknowledged')
-                    self._account_deltas.setdefault(ui_account, AccountDeltaPublisher()).publish(snapshot, deliver)
+                    tracker.checkpoint(token, snapshot)
                     LOGGER.info(
                         "Published Tiger account snapshot account_id=%s positions=%d reason=%s",
                         ui_account,

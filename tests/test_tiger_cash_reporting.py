@@ -47,16 +47,16 @@ class TigerCashReportingTests(unittest.TestCase):
             "USD": {"cash_balance": 1000, "cash_available_for_trade": 625},
             "HKD": {"cash_balance": 0},
         })
-        reporter = AccountReporter.__new__(AccountReporter)
-        reporter._broker = broker
+        broker.ui_account_ids = ["TIGER-A"]
+        broker.account_reporting_targets = Mock(return_value=[("TIGER-A", "BROKER-A")])
+        reporter = AccountReporter(broker, threading.Event())
         reporter._producer = Mock()
-        reporter._account_deltas = {}
         reporter._producer.produce.side_effect = lambda **kwargs: kwargs['on_delivery'](None, None)
-        reporter._targets = [("TIGER-A", "BROKER-A")]
-        reporter._publish_lock = threading.RLock()
         reporter._topic = "account-details"
 
-        reporter.publish_all_now("test")
+        reporter.request_order_poll()
+        reporter._producer.produce.assert_not_called()
+        reporter._holdings_timer.read()
 
         reporter._producer.produce.assert_called_once()
         published = reporter._producer.produce.call_args.kwargs

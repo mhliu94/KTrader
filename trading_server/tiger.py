@@ -1557,7 +1557,7 @@ class AccountReporter:
             self._wake_orders.wait(max(.05, 1.0 - (time.monotonic() - started)))
             self._wake_orders.clear()
 
-    def publish_all_now(self, reason: str = "manual") -> None:
+    def request_order_poll(self) -> None:
         self._wake_orders.set()
 
     def _send_position(self, ui_account, snapshot, full):
@@ -1749,9 +1749,9 @@ class TradingCommandConsumer:
         if self._reporter is None:
             return
         try:
-            self._reporter.publish_all_now("command_id=%s" % command_id(command))
+            self._reporter.request_order_poll()
         except Exception:
-            LOGGER.exception("Failed immediate Tiger account snapshot command_id=%s", command_id(command))
+            LOGGER.exception("Failed to wake Tiger order monitoring command_id=%s", command_id(command))
 
     def _is_tiger_order(self, command: Dict[str, Any]) -> bool:
         account_id = str(command.get("account_id") or "").strip()
@@ -1863,7 +1863,7 @@ def main() -> int:
         scheduler = DelayedOrderScheduler(
             broker,
             stop_event,
-            after_execute=lambda command: reporter.publish_all_now("delayed_command_id=%s" % command_id(command)),
+            after_execute=lambda command: reporter.request_order_poll(),
         )
         scheduler.start()
         consumer = TradingCommandConsumer(broker, scheduler, stop_event, reporter)

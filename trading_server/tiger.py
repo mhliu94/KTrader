@@ -20,6 +20,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
@@ -28,9 +29,11 @@ from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 try:
     from .account_delta import AccountDeltaPublisher
     from .holdings_timer import HoldingsTimer, PositionProjection
+    from .tiger_ioc import TigerIocJournal
 except ImportError:  # Direct script launcher.
     from account_delta import AccountDeltaPublisher
     from holdings_timer import HoldingsTimer, PositionProjection
+    from tiger_ioc import TigerIocJournal
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 LOGGER = logging.getLogger("tiger-trading-server")
@@ -486,6 +489,12 @@ class TigerBroker:
         self.currency = os.getenv("TIGER_CURRENCY", "USD")
         self.cash_currencies = env_csv("TIGER_CASH_CURRENCIES", "USD,HKD")
         self.cancel_order_fetch_limit = env_int("TIGER_CANCEL_ORDER_FETCH_LIMIT", 100, minimum=1)
+        self.ioc_cancel_after_seconds = float(os.getenv("TIGER_IOC_CANCEL_AFTER_SECONDS", "1"))
+        if not math.isfinite(self.ioc_cancel_after_seconds) or not 0 <= self.ioc_cancel_after_seconds <= 300:
+            raise ValueError("TIGER_IOC_CANCEL_AFTER_SECONDS must be finite and within 0..300")
+        state_home = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+        self.ioc_journal_path = Path(os.getenv("TIGER_IOC_JOURNAL") or state_home / "ktrader" / "tiger-ioc.sqlite3")
+        self.ioc_journal = None
         self.forex_segment = normalize_tiger_segment(os.getenv("TIGER_FOREX_SEG_TYPE", "SEC"))
         self.default_account = os.getenv("TIGER_ACCOUNT", "").strip()
         self.trading_account_configs = load_trading_account_configs()
@@ -1047,7 +1056,7 @@ class TigerBroker:
             order,
         )
 
-    def place_limit_order(self, command: Dict[str, Any]) -> Optional[Any]:
+    def place_limit_order(self, command: Dict[str, Any], *, before_submit=None, on_ticket=None) -> Optional[Any]:
         symbol = str(command.get("symbol") or "").strip().upper()
         side = str(command.get("side") or "").strip().upper()
         if not symbol:
@@ -1089,12 +1098,18 @@ class TigerBroker:
 
         contract = self._stock_contract(symbol=symbol, currency=self.currency)
         order = self._limit_order(account=account, contract=contract, action=side, quantity=quantity, limit_price=limit_price)
+        if before_submit is not None:
+            prior = before_submit()
+            if prior is not None:
+                return prior["ticket"]
         tiger_order_id = self._trade_client.place_order(order)
         if tiger_order_id is None:
             raise RuntimeError(
                 "Tiger limit order command_id=%s returned no order id; order may not have been accepted: %s"
                 % (command_id(command), order)
             )
+        if on_ticket is not None:
+            on_ticket(tiger_order_id)
         LOGGER.info(
             "Placed Tiger limit order command_id=%s tiger_order_id=%s order=%s",
             command_id(command),
@@ -1109,13 +1124,29 @@ class TigerBroker:
         target_symbol: str,
         placed_order_id: Any,
         command: Dict[str, Any],
+        deadline: float,
     ) -> None:
         orders = self._get_open_orders_for_cancel(account=account, target_symbol=target_symbol)
         matched_orders = [order for order in orders if order_matches_placed_order(order, placed_order_id)]
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+            if not matched_orders:
+                orders = self._get_open_orders_for_cancel(account=account, target_symbol=target_symbol)
+                matched_orders = [order for order in orders if order_matches_placed_order(order, placed_order_id)]
         cancelled = 0
         failed = 0
         skipped_missing_id = 0
 
+        if len(matched_orders) > 1:
+            raise RuntimeError("Tiger IOC reference matched multiple orders; reconcile before cancellation")
+        if not matched_orders and positive_int_or_none(placed_order_id) is not None:
+            lookup = getattr(self._trade_client, "get_order", None)
+            exact = lookup(account=account, id=int(placed_order_id)) if callable(lookup) else None
+            if exact is not None and order_matches_placed_order(exact,placed_order_id):
+                state = pick_first_attr(exact, ("status",), "")
+                if getattr(state, "name", str(state)).upper() in {"FILLED","CANCELED","CANCELLED","REJECTED","EXPIRED"}:
+                    self.ioc_journal.terminal(account, placed_order_id)
         for order in matched_orders:
             cancel_field, cancel_value = extract_order_cancel_ref(order)
             if cancel_field is None or cancel_value is None:
@@ -1123,11 +1154,14 @@ class TigerBroker:
                 LOGGER.warning("Skipping Tiger IOC open order without usable cancel id: %s", order)
                 continue
 
+            if not self.ioc_journal.claim_cancel(account, command_id(command), placed_order_id):
+                return
             try:
                 if cancel_field == "id":
                     self._trade_client.cancel_order(account=account, id=cancel_value)
                 else:
                     self._trade_client.cancel_order(account=account, order_id=cancel_value)
+                self.ioc_journal.requested(account, command_id(command))
                 cancelled += 1
             except Exception:
                 failed += 1
@@ -1157,7 +1191,23 @@ class TigerBroker:
     def place_limit_order_ioc(self, command: Dict[str, Any]) -> None:
         account = self.resolve_account(command)
         target_symbol = normalize_symbol_for_compare(command.get("symbol"))
-        tiger_order_id = self.place_limit_order(command)
+        deadline = None
+        prior = None
+        if not self.dry_run and self.ioc_journal is None:
+            self.ioc_journal = TigerIocJournal(self.ioc_journal_path)
+        def reserve():
+            nonlocal prior, deadline
+            prior = self.ioc_journal.reserve(account, command)
+            if prior is not None:
+                deadline = time.monotonic() + max(0, prior["due"] - time.time())
+            return prior
+        def ticket_known(identifier):
+            nonlocal deadline
+            if positive_int_or_none(identifier) is None:
+                raise RuntimeError("Accepted Tiger IOC has no verified numeric broker ticket")
+            deadline = time.monotonic() + self.ioc_cancel_after_seconds
+            self.ioc_journal.acknowledge(account, command_id(command), identifier, time.time() + self.ioc_cancel_after_seconds)
+        tiger_order_id = self.place_limit_order(command, before_submit=reserve, on_ticket=ticket_known)
 
         if self.dry_run:
             LOGGER.info(
@@ -1168,14 +1218,28 @@ class TigerBroker:
             )
             return
 
-        if tiger_order_id is None:
+        if tiger_order_id is None or deadline is None:
             raise RuntimeError("Tiger IOC limit order command_id=%s returned no order id" % command_id(command))
+        if prior is not None and prior["state"] != "pending":
+            return
         self._cancel_open_orders_for_placed_order(
             account=account,
             target_symbol=target_symbol,
             placed_order_id=tiger_order_id,
             command=command,
+            deadline=deadline,
         )
+
+    def recover_ioc_deadlines(self):
+        if self.dry_run or not self.ioc_journal_path.is_file():
+            return
+        self.ioc_journal = TigerIocJournal(self.ioc_journal_path)
+        for row in self.ioc_journal.pending():
+            command = dict(json.loads(row["intent"]), command_id=row["command_id"])
+            if self.resolve_account(command) != row["account"]:
+                raise ValueError("A pending Tiger IOC belongs to a different account mapping")
+            self._cancel_open_orders_for_placed_order(row["account"], normalize_symbol_for_compare(command["symbol"]),
+                row["ticket"], command, time.monotonic() + max(0, row["due"] - time.time()))
 
     def convert_currency(self, command: Dict[str, Any]) -> None:
         source_currency = str(command.get("source_currency") or "").strip().upper()
@@ -1858,6 +1922,7 @@ def main() -> int:
         broker = TigerBroker()
         if env_bool("TIGER_PRECHECK_ONLY", False):
             return run_precheck(broker)
+        broker.recover_ioc_deadlines()
         reporter = AccountReporter(broker, stop_event)
         reporter.start()
         scheduler = DelayedOrderScheduler(

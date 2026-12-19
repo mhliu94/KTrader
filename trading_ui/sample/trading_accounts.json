@@ -146,8 +146,8 @@
       "trading_medium": "API"
     },
     {
-      "ip_address": "148.113.190.49",
-      "machine_alias": "OVH-BareMetal-Toronto3",
+      "ip_address": "5.135.140.142",
+      "machine_alias": "OVH-Kimsufi-FR1",
       "numeric_id": 19,
       "string_id": "GIGA-GAOYUE",
       "owner_type": "individual",
